@@ -141,6 +141,7 @@ export const ko = {
   'quota.estimated': '추정 한도',
   'quota.willReachLimit': '곧 한도 도달',
   'quota.noData': '데이터 없음',
+  'quota.windowUnavailable': '{provider}에서 제공한 할당량 보고서에 이 기간의 데이터가 없습니다.',
   'quota.resetUnavailable': '초기화 시간 알 수 없음',
   'quota.usedAria': '{label} 사용량',
   'quota.historyTooltip': '지난 {days}일 사용률',

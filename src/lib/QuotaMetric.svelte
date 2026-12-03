@@ -156,11 +156,13 @@
     <h2>
       {quota.label}
       {#if quota.sourceNote && !quota.estimated}
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard focus reveals the source tooltip.) -->
         <span
           class="metric-estimate"
           data-tooltip={quota.sourceNote}
           aria-label={quota.sourceNote}
           role="img"
+          tabindex="0"
         >
           <Icon name="about" size={11} strokeWidth={1.9} />
         </span>
@@ -272,7 +274,12 @@
       line-height: 17px;
     }
 
+    .metric__heading h2 {
+      position: relative;
+    }
+
     .metric__heading .metric-estimate {
+      position: static;
       display: inline-flex;
       margin-left: 3px;
       color: var(--secondary);

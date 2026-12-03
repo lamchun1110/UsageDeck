@@ -96,7 +96,15 @@
       <div class="meter"></div>
     </div>
     <div class="metric__reading">
-      <span>{t('quota.noData')}</span><span>{t('quota.resetUnavailable')}</span>
+      {#if snapshot.quotas.length > 0 && snapshot.warnings.length > 0}
+        <span
+          >{t('quota.windowUnavailable', {
+            provider: catalog.displayName(snapshot.providerId),
+          })}</span
+        >
+      {:else}
+        <span>{t('quota.noData')}</span><span>{t('quota.resetUnavailable')}</span>
+      {/if}
     </div>
   </section>
 {:else if definition?.source.kind === 'trend'}

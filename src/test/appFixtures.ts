@@ -135,7 +135,7 @@ export const providerCatalog: ProviderCatalog = {
       localUsageSourceNote: null,
       links: [],
       metrics: [
-        quota('antigravity.geminiPro', 'Session', 'geminiPro', true),
+        quota('antigravity.geminiPro', 'Session', 'geminiPro'),
         quota('antigravity.geminiWeekly', 'Weekly', 'geminiWeekly'),
         quota('antigravity.claude', 'Claude', 'claude', true),
         quota('antigravity.claudeWeekly', 'Claude Weekly', 'claudeWeekly'),
@@ -292,7 +292,7 @@ export const claudeState: ProviderViewState = {
   },
 };
 
-export const antigravityState: ProviderViewState = {
+export const antigravityState = {
   source: 'live',
   refreshing: false,
   stale: false,
@@ -309,23 +309,25 @@ export const antigravityState: ProviderViewState = {
         id: 'geminiPro',
         label: 'Session',
         usedPercent: 0,
-        resetsAt: '2099-01-01T00:00:00Z',
+        resetsAt: new Date(2099, 0, 1, 16, 24).toISOString(),
         periodSeconds: 18000,
         format: 'percent',
         usedValue: null,
         limitValue: null,
         estimated: false,
+        sourceNote: 'Antigravity CLI (agy usage --json)',
       },
       {
         id: 'geminiWeekly',
         label: 'Weekly',
         usedPercent: 13,
-        resetsAt: '2099-01-07T00:00:00Z',
+        resetsAt: new Date(2099, 0, 7, 11, 37).toISOString(),
         periodSeconds: 604800,
         format: 'percent',
         usedValue: null,
         limitValue: null,
         estimated: false,
+        sourceNote: 'Antigravity CLI (agy usage --json)',
       },
     ],
     valueMetrics: [],
@@ -333,7 +335,7 @@ export const antigravityState: ProviderViewState = {
     notices: [],
     usage: { today: null, yesterday: null, last30Days: null, daily: [], unknownModels: [] },
   },
-};
+} satisfies ProviderViewState;
 
 export const settingsState: SettingsViewState = {
   settingsRevision: 0,

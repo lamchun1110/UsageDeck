@@ -140,6 +140,7 @@ export const zhCN = {
   'quota.estimated': '预估额度',
   'quota.willReachLimit': '即将达到上限',
   'quota.noData': '暂无数据',
+  'quota.windowUnavailable': '{provider} 的配额报告未提供此周期的数据。',
   'quota.resetUnavailable': '重置时间未知',
   'quota.usedAria': '{label}已用',
   'quota.historyTooltip': '过去 {days} 天的已用百分比',

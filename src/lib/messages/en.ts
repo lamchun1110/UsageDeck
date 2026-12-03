@@ -141,6 +141,7 @@ export const en = {
   'quota.estimated': 'Estimated quota',
   'quota.willReachLimit': 'Will reach limit',
   'quota.noData': 'No data',
+  'quota.windowUnavailable': 'This window is unavailable in the quota report from {provider}.',
   'quota.resetUnavailable': 'Reset unavailable',
   'quota.usedAria': '{label} used',
   'quota.historyTooltip': 'Used percent over the last {days} days',
