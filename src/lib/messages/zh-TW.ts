@@ -140,6 +140,7 @@ export const zhTW = {
   'quota.estimated': '預估額度',
   'quota.willReachLimit': '即將達到上限',
   'quota.noData': '暫無資料',
+  'quota.windowUnavailable': '{provider} 的配額報告未提供此週期的資料。',
   'quota.resetUnavailable': '重置時間未知',
   'quota.usedAria': '{label}已用',
   'quota.historyTooltip': '過去 {days} 天的已用百分比',

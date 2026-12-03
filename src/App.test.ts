@@ -292,11 +292,13 @@ describe('UsageDeck dashboard', () => {
     }
   });
 
-  it('renders Claude and Antigravity independently with provider-specific quota formats', async () => {
-    const multiProviderSettings = {
+  function renderWithAntigravity(state: ProviderViewState) {
+    const multiProviderSettings: SettingsViewState = {
       ...settingsState,
       settings: {
         ...settingsState.settings,
+        resetDisplay: 'exact',
+        timeFormat: 'twentyFourHour',
         providers: [
           {
             id: 'claude',
@@ -345,7 +347,7 @@ describe('UsageDeck dashboard', () => {
     mockInvoke((command: string) => {
       if (command === 'get_usage_state')
         return Promise.resolve({
-          providers: { claude: claudeState, codex: codexState, antigravity: antigravityState },
+          providers: { claude: claudeState, codex: codexState, antigravity: state },
         });
       if (command === 'get_app_settings') return Promise.resolve(multiProviderSettings);
       if (command === 'check_for_updates')
@@ -359,12 +361,55 @@ describe('UsageDeck dashboard', () => {
         });
       return Promise.resolve(multiProviderSettings);
     });
-
     render(App);
+  }
+
+  it('shows the Gemini session and weekly readings, sources, and independent resets alongside Claude', async () => {
+    renderWithAntigravity(antigravityState);
     expect(await screen.findByRole('heading', { name: 'Claude' })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: 'Antigravity' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '$37.50 left' })).toBeInTheDocument();
-    expect(screen.getAllByRole('progressbar')).toHaveLength(6);
+    const card = within(screen.getByRole('group', { name: 'Antigravity provider' }));
+    const session = within(card.getByRole('region', { name: 'Session quota' }));
+    const weekly = within(card.getByRole('region', { name: 'Weekly quota' }));
+
+    expect(session.getByRole('button', { name: '100% left' })).toBeInTheDocument();
+    expect(session.getByRole('button', { name: 'Resets Jan 1 at 16:24' })).toBeInTheDocument();
+    expect(weekly.getByRole('button', { name: '87% left' })).toBeInTheDocument();
+    expect(weekly.getByRole('button', { name: 'Resets Jan 7 at 11:37' })).toBeInTheDocument();
+    for (const row of [session, weekly]) {
+      const source = 'Antigravity CLI (agy usage --json)';
+      const sourceInfo = row.getByRole('img', { name: source });
+      expect(sourceInfo).toHaveAttribute('data-tooltip', source);
+      sourceInfo.focus();
+      expect(sourceInfo).toHaveFocus();
+    }
+  });
+
+  it('explains an omitted Gemini weekly window and keeps the measured session visible', async () => {
+    const snapshot = antigravityState.snapshot;
+    const source = 'Antigravity language server model quotas (GetCommandModelConfigs)';
+    const warning = `Gemini weekly quota unavailable. Measured quotas came from ${source}. A weekly reading requires a separate Gemini weekly bucket.`;
+    renderWithAntigravity({
+      ...antigravityState,
+      snapshot: {
+        ...snapshot,
+        quotas: [{ ...snapshot.quotas[0], usedPercent: 25, sourceNote: source }],
+        warnings: [warning],
+      },
+    });
+    const card = within(await screen.findByRole('group', { name: 'Antigravity provider' }));
+    const session = within(card.getByRole('region', { name: 'Session quota' }));
+    const weekly = within(card.getByRole('region', { name: 'Weekly quota' }));
+
+    expect(session.getByRole('button', { name: '75% left' })).toBeInTheDocument();
+    expect(session.getByRole('button', { name: 'Resets Jan 1 at 16:24' })).toBeInTheDocument();
+    expect(session.getByRole('img', { name: source })).toHaveAttribute('data-tooltip', source);
+    expect(
+      weekly.getByText('This window is unavailable in the quota report from Antigravity.'),
+    ).toBeVisible();
+    expect(weekly.queryByRole('progressbar')).toBeNull();
+    expect(weekly.queryByRole('button')).toBeNull();
+    expect(card.getByLabelText(warning)).toHaveAttribute('data-tooltip', warning);
   });
 
   it('renames an observed Claude card from its context menu', async () => {

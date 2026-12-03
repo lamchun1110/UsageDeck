@@ -142,6 +142,7 @@ export const ja = {
   'quota.estimated': '推定クォータ',
   'quota.willReachLimit': 'まもなく上限',
   'quota.noData': 'データなし',
+  'quota.windowUnavailable': '{provider} のレポートには、この期間の利用枠が含まれていません。',
   'quota.resetUnavailable': 'リセット時刻不明',
   'quota.usedAria': '{label}の使用量',
   'quota.historyTooltip': '過去 {days} 日の使用率',

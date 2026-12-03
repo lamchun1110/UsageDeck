@@ -127,6 +127,7 @@
   }
 
   .usage-label-warning::after,
+  .metric__heading .metric-estimate::after,
   .screen-header > :first-child[data-tooltip]::after {
     right: auto;
     left: 0;
@@ -136,6 +137,8 @@
 
   .usage-label-warning:hover::after,
   .usage-label-warning:focus-visible::after,
+  .metric__heading .metric-estimate:hover::after,
+  .metric__heading .metric-estimate:focus-visible::after,
   .screen-header > :first-child[data-tooltip]:hover::after,
   .screen-header > :first-child[data-tooltip]:focus-visible::after {
     transform: translate(0, 0) scale(1);

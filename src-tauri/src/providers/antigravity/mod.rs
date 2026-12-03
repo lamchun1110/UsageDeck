@@ -1,4 +1,5 @@
 mod auth;
+mod cli;
 mod client;
 mod discovery;
 mod mapper;
@@ -10,7 +11,8 @@ use serde_json::{json, Value};
 use thiserror::Error;
 
 use crate::models::{
-    MetricDefinition, MetricSection, ProviderDefinition, ProviderSnapshot, UsageHistory,
+    MetricDefinition, MetricSection, ProviderDefinition, ProviderSnapshot, QuotaWindow,
+    UsageHistory,
 };
 
 use self::{
@@ -18,8 +20,8 @@ use self::{
     client::{AntigravityClient, CloudOutcome, CloudUserAgent, RefreshOutcome},
     discovery::discover,
     mapper::{
-        build_legacy_quotas, parse_cloud_models, parse_command_model_configs, parse_plan,
-        parse_quota_buckets, parse_quota_summary, parse_user_status,
+        build_legacy_quotas, parse_cloud_models, parse_command_model_configs, parse_quota_buckets,
+        parse_quota_summary, parse_user_status,
     },
 };
 
@@ -42,7 +44,8 @@ pub(crate) fn definition() -> ProviderDefinition {
                 "antigravity.geminiPro",
                 "Session",
                 "geminiPro",
-                true,
+                // Google supplies a reset time even when this window has zero usage.
+                false,
                 true,
                 MetricSection::AlwaysVisible,
                 true,
@@ -110,42 +113,16 @@ impl AntigravityProvider {
     }
 
     fn refresh_inner(&self) -> Result<ProviderSnapshot, AntigravityError> {
-        if let Some(server) = discover() {
-            if let Some(summary) = self
-                .client
-                .call_language_server(&server, "RetrieveUserQuotaSummary")
-            {
-                if let Some(quotas) = parse_quota_summary(&summary) {
-                    let plan = self
-                        .client
-                        .call_language_server(&server, "GetUserStatus")
-                        .as_ref()
-                        .and_then(parse_plan);
-                    return Ok(snapshot(plan, quotas));
-                }
-            }
+        let cli = cli::read_quotas().map(|quotas| snapshot(None, quotas));
+        with_gemini_fallback(cli, || {
+            let local = discover().and_then(|server| {
+                local_snapshot(|method| self.client.call_language_server(&server, method))
+            });
+            with_gemini_fallback(local, || self.refresh_cloud())
+        })
+    }
 
-            if let Some(status) = self.client.call_language_server(&server, "GetUserStatus") {
-                if let Some((plan, configs)) = parse_user_status(&status) {
-                    let quotas = build_legacy_quotas(configs);
-                    if !quotas.is_empty() {
-                        return Ok(snapshot(plan, quotas));
-                    }
-                }
-                if let Some(configs) = self
-                    .client
-                    .call_language_server(&server, "GetCommandModelConfigs")
-                    .as_ref()
-                    .and_then(parse_command_model_configs)
-                {
-                    let quotas = build_legacy_quotas(configs);
-                    if !quotas.is_empty() {
-                        return Ok(snapshot(None, quotas));
-                    }
-                }
-            }
-        }
-
+    fn refresh_cloud(&self) -> Result<ProviderSnapshot, AntigravityError> {
         let keychain = match load_token()? {
             Some(token) => token,
             None => {
@@ -213,88 +190,201 @@ impl AntigravityProvider {
     }
 
     fn fetch_remote(&self, token: &str) -> Result<ProviderSnapshot, AntigravityError> {
-        match self.client.cloud_code(
+        let summary = self.client.cloud_responses(
             QUOTA_SUMMARY_PATH,
             token,
             json!({}),
             CloudUserAgent::Antigravity,
-        ) {
-            CloudOutcome::Ok(value) => {
-                if let Some(quotas) = parse_quota_summary(&value) {
-                    return Ok(snapshot(self.load_remote_plan(token), quotas));
+        );
+        let mut quotas = cloud_summary(summary)?;
+        if !has_quota(&quotas, "geminiPro") {
+            match self.client.cloud_code(
+                FETCH_MODELS_PATH,
+                token,
+                json!({}),
+                CloudUserAgent::Antigravity,
+            ) {
+                CloudOutcome::Ok(value) => extend_missing(
+                    &mut quotas,
+                    build_legacy_quotas(
+                        parse_cloud_models(&value),
+                        "Google Cloud Code model quotas (fetchAvailableModels)",
+                    ),
+                ),
+                CloudOutcome::AuthFailed if quotas.is_empty() => {
+                    return Err(AntigravityError::AuthExpired)
                 }
+                _ => {}
             }
-            CloudOutcome::AuthFailed => return Err(AntigravityError::AuthExpired),
-            CloudOutcome::Unavailable => {}
         }
 
-        match self.client.cloud_code(
-            FETCH_MODELS_PATH,
-            token,
-            json!({}),
-            CloudUserAgent::Antigravity,
-        ) {
-            CloudOutcome::Ok(value) => {
-                let quotas = build_legacy_quotas(parse_cloud_models(&value));
-                if !quotas.is_empty() {
-                    return Ok(snapshot(self.load_remote_plan(token), quotas));
-                }
-            }
-            CloudOutcome::AuthFailed => return Err(AntigravityError::AuthExpired),
-            CloudOutcome::Unavailable => {}
-        }
-
-        let (plan, project) = match self.client.cloud_code(
-            LOAD_CODE_ASSIST_PATH,
-            token,
-            json!({}),
-            CloudUserAgent::Agy,
-        ) {
-            CloudOutcome::Ok(value) => (
-                remote_plan(&value),
-                value
-                    .get("cloudaicompanionProject")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.trim().is_empty())
-                    .map(str::to_owned),
-            ),
-            CloudOutcome::AuthFailed => return Err(AntigravityError::AuthExpired),
-            CloudOutcome::Unavailable => (None, None),
-        };
-
-        let body = project
-            .as_ref()
-            .map(|project| json!({"project": project}))
-            .unwrap_or_else(|| json!({}));
-        let mut quota =
+        let account =
             self.client
-                .cloud_code(RETRIEVE_QUOTA_PATH, token, body, CloudUserAgent::Agy);
-        if matches!(quota, CloudOutcome::Unavailable) && project.is_some() {
-            quota =
+                .cloud_code(LOAD_CODE_ASSIST_PATH, token, json!({}), CloudUserAgent::Agy);
+        let account = match account {
+            CloudOutcome::Ok(value) => Some(value),
+            CloudOutcome::AuthFailed if quotas.is_empty() => {
+                return Err(AntigravityError::AuthExpired)
+            }
+            _ => None,
+        };
+        let plan = account.as_ref().and_then(remote_plan);
+        if !has_quota(&quotas, "geminiPro") {
+            let project = account
+                .as_ref()
+                .and_then(|value| value.get("cloudaicompanionProject"))
+                .and_then(Value::as_str)
+                .filter(|project| !project.trim().is_empty());
+            let body = project
+                .map(|project| json!({"project": project}))
+                .unwrap_or_else(|| json!({}));
+            let mut quota =
                 self.client
-                    .cloud_code(RETRIEVE_QUOTA_PATH, token, json!({}), CloudUserAgent::Agy);
+                    .cloud_code(RETRIEVE_QUOTA_PATH, token, body, CloudUserAgent::Agy);
+            if matches!(quota, CloudOutcome::Unavailable) && project.is_some() {
+                quota = self.client.cloud_code(
+                    RETRIEVE_QUOTA_PATH,
+                    token,
+                    json!({}),
+                    CloudUserAgent::Agy,
+                );
+            }
+            match quota {
+                CloudOutcome::Ok(value) => extend_missing(
+                    &mut quotas,
+                    build_legacy_quotas(
+                        parse_quota_buckets(&value),
+                        "Google Cloud Code model quotas (retrieveUserQuota)",
+                    ),
+                ),
+                CloudOutcome::AuthFailed if quotas.is_empty() => {
+                    return Err(AntigravityError::AuthExpired)
+                }
+                _ => {}
+            }
         }
-        match quota {
+        if quotas.is_empty() {
+            Err(AntigravityError::Unavailable)
+        } else {
+            Ok(snapshot(plan, quotas))
+        }
+    }
+}
+
+/// CLI, IDE and keychain logins may belong to different accounts. Select a whole snapshot;
+/// only requests to one language server or made with one access token can combine windows.
+fn with_gemini_fallback(
+    primary: Option<ProviderSnapshot>,
+    fallback: impl FnOnce() -> Result<ProviderSnapshot, AntigravityError>,
+) -> Result<ProviderSnapshot, AntigravityError> {
+    let Some(primary) = primary else {
+        return fallback();
+    };
+    let measured = gemini_window_count(&primary.quotas);
+    if measured == 2 {
+        return Ok(primary);
+    }
+    match fallback() {
+        Ok(next) if gemini_window_count(&next.quotas) > measured => Ok(next),
+        _ => Ok(primary),
+    }
+}
+
+fn has_quota(quotas: &[QuotaWindow], id: &str) -> bool {
+    quotas.iter().any(|quota| quota.id == id)
+}
+
+fn gemini_window_count(quotas: &[QuotaWindow]) -> usize {
+    usize::from(has_quota(quotas, "geminiPro")) + usize::from(has_quota(quotas, "geminiWeekly"))
+}
+
+fn extend_missing(quotas: &mut Vec<QuotaWindow>, additional: Vec<QuotaWindow>) {
+    for quota in additional {
+        if !has_quota(quotas, &quota.id) {
+            quotas.push(quota);
+        }
+    }
+}
+
+fn local_snapshot(mut call: impl FnMut(&str) -> Option<Value>) -> Option<ProviderSnapshot> {
+    let mut quotas = call("RetrieveUserQuotaSummary")
+        .and_then(|value| {
+            parse_quota_summary(
+                &value,
+                "Antigravity language server (RetrieveUserQuotaSummary)",
+            )
+        })
+        .unwrap_or_default();
+    let status = call("GetUserStatus");
+    let (plan, configs) = status
+        .as_ref()
+        .and_then(parse_user_status)
+        .unwrap_or_default();
+    if !has_quota(&quotas, "geminiPro") {
+        extend_missing(
+            &mut quotas,
+            build_legacy_quotas(
+                configs,
+                "Antigravity language server model quotas (GetUserStatus)",
+            ),
+        );
+    }
+    if !has_quota(&quotas, "geminiPro") {
+        if let Some(configs) = call("GetCommandModelConfigs")
+            .as_ref()
+            .and_then(parse_command_model_configs)
+        {
+            extend_missing(
+                &mut quotas,
+                build_legacy_quotas(
+                    configs,
+                    "Antigravity language server model quotas (GetCommandModelConfigs)",
+                ),
+            );
+        }
+    }
+    (!quotas.is_empty()).then(|| snapshot(plan, quotas))
+}
+
+fn cloud_summary(
+    responses: impl Iterator<Item = CloudOutcome>,
+) -> Result<Vec<QuotaWindow>, AntigravityError> {
+    let mut quotas = Vec::new();
+    let mut auth_failed = false;
+    let mut authenticated_response = false;
+    for (index, response) in responses.enumerate() {
+        match response {
             CloudOutcome::Ok(value) => {
-                let quotas = build_legacy_quotas(parse_quota_buckets(&value));
-                if !quotas.is_empty() {
-                    return Ok(snapshot(plan, quotas));
+                authenticated_response = true;
+                let source = if index == 0 {
+                    "Google Cloud Code daily quota summary"
+                } else {
+                    "Google Cloud Code quota summary"
+                };
+                if let Some(mut windows) = parse_quota_summary(&value, source) {
+                    // After a partial daily summary the alternate host can return placeholder
+                    // Gemini buckets at 100% remaining with no real reset.
+                    if index > 0 && !quotas.is_empty() {
+                        windows.retain(|quota| {
+                            !matches!(quota.id.as_str(), "geminiPro" | "geminiWeekly")
+                                || quota.used_percent > 0.0
+                                || quota.resets_at.is_some()
+                        });
+                    }
+                    extend_missing(&mut quotas, windows);
+                    if gemini_window_count(&quotas) == 2 {
+                        break;
+                    }
                 }
             }
-            CloudOutcome::AuthFailed => return Err(AntigravityError::AuthExpired),
+            CloudOutcome::AuthFailed => auth_failed = true,
             CloudOutcome::Unavailable => {}
         }
-        Err(AntigravityError::Unavailable)
     }
-
-    fn load_remote_plan(&self, token: &str) -> Option<String> {
-        match self
-            .client
-            .cloud_code(LOAD_CODE_ASSIST_PATH, token, json!({}), CloudUserAgent::Agy)
-        {
-            CloudOutcome::Ok(value) => remote_plan(&value),
-            _ => None,
-        }
+    if auth_failed && !authenticated_response {
+        Err(AntigravityError::AuthExpired)
+    } else {
+        Ok(quotas)
     }
 }
 
@@ -365,7 +455,33 @@ fn remote_plan(value: &Value) -> Option<String> {
     Some(raw.into())
 }
 
-fn snapshot(plan: Option<String>, quotas: Vec<crate::models::QuotaWindow>) -> ProviderSnapshot {
+fn snapshot(plan: Option<String>, mut quotas: Vec<QuotaWindow>) -> ProviderSnapshot {
+    quotas.sort_by_key(mapper::quota_order);
+    let missing = match (
+        has_quota(&quotas, "geminiPro"),
+        has_quota(&quotas, "geminiWeekly"),
+    ) {
+        (false, false) => Some("session and weekly quotas"),
+        (false, true) => Some("session quota"),
+        (true, false) => Some("weekly quota"),
+        (true, true) => None,
+    };
+    let warnings = missing
+        .into_iter()
+        .map(|window| {
+            let sources: std::collections::BTreeSet<_> = quotas
+                .iter()
+                .filter_map(|quota| quota.source_note.as_deref())
+                .collect();
+            let sources = sources.into_iter().collect::<Vec<_>>().join(" and ");
+            let mut warning =
+                format!("Gemini {window} unavailable. Measured quotas came from {sources}.");
+            if !has_quota(&quotas, "geminiWeekly") {
+                warning.push_str(" A weekly reading requires a separate Gemini weekly bucket.");
+            }
+            warning
+        })
+        .collect();
     ProviderSnapshot {
         provider_id: "antigravity".into(),
         plan,
@@ -374,7 +490,7 @@ fn snapshot(plan: Option<String>, quotas: Vec<crate::models::QuotaWindow>) -> Pr
         status_metrics: Vec::new(),
         notices: Vec::new(),
         usage: UsageHistory::default(),
-        warnings: Vec::new(),
+        warnings,
         refreshed_at: Utc::now(),
     }
 }
@@ -421,6 +537,135 @@ mod tests {
         access_token_candidates, auth::AntigravityToken, credential_failure, has_refresh_source,
         should_refresh_access_token, AntigravityError,
     };
+
+    #[test]
+    fn missing_user_status_does_not_suppress_command_models_or_overwrite_summary() {
+        for status in [
+            None,
+            Some(serde_json::json!({"userStatus":{"userTier":{"name":"Google AI Pro"}}})),
+        ] {
+            let result = super::local_snapshot(|method| match method {
+                "RetrieveUserQuotaSummary" => Some(serde_json::json!({"groups":[{"buckets":[
+                    {"bucketId":"gemini-weekly","remainingFraction":0.4,"resetTime":"2026-12-10T03:00:00Z"}
+                ]}]})),
+                "GetUserStatus" => status.clone(),
+                "GetCommandModelConfigs" => Some(serde_json::json!({"clientModelConfigs":[
+                    {"label":"Gemini Flash","quotaInfo":{"remainingFraction":0.8,"resetTime":"2026-12-03T08:00:00Z"}}
+                ]})),
+                _ => panic!("unexpected method {method}"),
+            }).unwrap();
+            assert_eq!(result.plan.is_some(), status.is_some());
+            if status.is_some() {
+                assert_eq!(result.plan.as_deref(), Some("Pro"));
+            }
+            let session = result.quotas.iter().find(|q| q.id == "geminiPro").unwrap();
+            let weekly = result
+                .quotas
+                .iter()
+                .find(|q| q.id == "geminiWeekly")
+                .unwrap();
+            assert_eq!(session.used_percent, 20.0);
+            assert_eq!(weekly.used_percent, 60.0);
+            assert_eq!(
+                session.resets_at.unwrap().to_rfc3339(),
+                "2026-12-03T08:00:00+00:00"
+            );
+            assert_eq!(
+                weekly.resets_at.unwrap().to_rfc3339(),
+                "2026-12-10T03:00:00+00:00"
+            );
+            assert!(session
+                .source_note
+                .as_deref()
+                .unwrap()
+                .contains("GetCommandModelConfigs"));
+            assert!(weekly
+                .source_note
+                .as_deref()
+                .unwrap()
+                .contains("RetrieveUserQuotaSummary"));
+            assert!(result.warnings.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_authenticated_empty_summary_allows_legacy_fallback_when_another_host_rejects_the_token() {
+        let responses = [
+            super::CloudOutcome::Ok(serde_json::json!({"groups": []})),
+            super::CloudOutcome::AuthFailed,
+        ];
+        assert!(super::cloud_summary(responses.into_iter())
+            .unwrap()
+            .is_empty());
+        assert!(matches!(
+            super::cloud_summary([super::CloudOutcome::AuthFailed].into_iter()),
+            Err(AntigravityError::AuthExpired)
+        ));
+    }
+
+    #[test]
+    fn alternate_resetless_full_placeholder_cannot_mask_a_missing_gemini_window() {
+        let first = serde_json::json!({"groups":[{"buckets":[{"bucketId":"3p-5h","remainingFraction":1}]}]});
+        let second = serde_json::json!({"groups":[{"buckets":[
+            {"bucketId":"gemini-weekly","remainingFraction":1,"resetTime":"1970-01-01T00:00:00Z"},
+            {"bucketId":"gemini-5h","remainingFraction":0.996}
+        ]}]});
+        let quotas =
+            super::cloud_summary([first, second].into_iter().map(super::CloudOutcome::Ok)).unwrap();
+        let snapshot = super::snapshot(None, quotas);
+        let [session, claude] = snapshot.quotas.as_slice() else {
+            panic!("expected the measured Gemini session and third-party quota");
+        };
+        assert_eq!(session.id, "geminiPro");
+        assert!((session.used_percent - 0.4).abs() < 1e-10);
+        assert_eq!(claude.id, "claude");
+        assert!(snapshot.warnings[0].contains("Gemini weekly quota unavailable"));
+    }
+
+    #[test]
+    fn independent_logins_select_whole_snapshots_and_preserve_partial_data_on_failure() {
+        let snapshot = |ids: &[&str], source| {
+            let buckets: Vec<_> = ids
+                .iter()
+                .map(|id| serde_json::json!({"bucketId":id, "remainingFraction":0.75}))
+                .collect();
+            super::snapshot(
+                None,
+                super::parse_quota_summary(
+                    &serde_json::json!({"groups":[{"buckets":buckets}]}),
+                    source,
+                )
+                .unwrap(),
+            )
+        };
+        let partial = || snapshot(&["gemini-5h", "3p-5h"], "test CLI");
+        let complete = || snapshot(&["gemini-weekly", "gemini-5h"], "test IDE");
+        let selected = super::with_gemini_fallback(Some(partial()), || Ok(complete())).unwrap();
+        assert_eq!(selected.quotas, complete().quotas);
+        assert!(selected.warnings.is_empty());
+        let retained =
+            super::with_gemini_fallback(Some(partial()), || Err(AntigravityError::NotSignedIn))
+                .unwrap();
+        assert_eq!(retained.quotas.len(), 2);
+        assert!(retained.warnings[0].contains("Gemini weekly quota unavailable"));
+        assert!(retained.warnings[0].contains("test CLI"));
+        let selected = super::with_gemini_fallback(Some(complete()), || {
+            panic!("complete snapshots need no fallback")
+        })
+        .unwrap();
+        assert_eq!(selected.quotas.len(), 2);
+    }
+
+    #[test]
+    fn gemini_session_shows_its_reported_reset_at_zero_usage() {
+        let definition = super::definition();
+        let session = definition
+            .metrics
+            .iter()
+            .find(|metric| metric.id == "antigravity.geminiPro")
+            .unwrap();
+        assert!(!session.source.session_window());
+    }
 
     #[test]
     fn keychain_access_token_precedes_a_distinct_cached_token() {

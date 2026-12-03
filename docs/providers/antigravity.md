@@ -11,13 +11,17 @@ UsageDeck tracks the shared Gemini and Claude quota pools reported by Antigravit
 | Claude        | Shared non-Gemini pool in the rolling 5-hour window |
 | Claude Weekly | Shared non-Gemini pool in the weekly window         |
 
-Only the pools available to the signed-in account are shown.
+The information icon beside a measured quota identifies its source. When a source reports only
+some windows, the dashboard shows the available measurements and explains the missing window.
 
 ## Sign-in and local data
 
-Sign in through Antigravity or run `agy`. UsageDeck reuses Antigravity's locally stored credentials
-and can also discover a compatible running Antigravity language server. No API key needs to be added
-to UsageDeck.
+Sign in through Antigravity or run `agy`. UsageDeck prefers the quota and reset times reported by
+`agy usage --json` when the installed CLI supports it. It can also discover a compatible running
+Antigravity language server or reuse Antigravity's locally stored credentials to read Google's
+Cloud Code quota data. With older per-model reports, the session row uses the lowest measured
+remaining percentage in the pool and that model's reset time. The weekly row requires a reported
+weekly quota bucket.
 
 ## Troubleshooting
 

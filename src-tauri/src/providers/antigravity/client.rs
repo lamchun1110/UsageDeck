@@ -158,7 +158,19 @@ impl AntigravityClient {
         body: Value,
         user_agent: CloudUserAgent,
     ) -> CloudOutcome {
-        for base in &self.cloud_bases {
+        self.cloud_responses(path, token, body, user_agent)
+            .find(|outcome| !matches!(outcome, CloudOutcome::Unavailable))
+            .unwrap_or(CloudOutcome::Unavailable)
+    }
+
+    pub(super) fn cloud_responses<'a>(
+        &'a self,
+        path: &'a str,
+        token: &'a str,
+        body: Value,
+        user_agent: CloudUserAgent,
+    ) -> impl Iterator<Item = CloudOutcome> + 'a {
+        self.cloud_bases.iter().map(move |base| {
             let response = self
                 .remote
                 .post(format!("{base}{path}"))
@@ -169,7 +181,7 @@ impl AntigravityClient {
                 .send();
             let Ok(response) = response else {
                 crate::app_warn!("http", "antigravity cloud request failed (transport)");
-                continue;
+                return CloudOutcome::Unavailable;
             };
             crate::app_debug!(
                 "http",
@@ -187,8 +199,8 @@ impl AntigravityClient {
                     return CloudOutcome::Ok(body);
                 }
             }
-        }
-        CloudOutcome::Unavailable
+            CloudOutcome::Unavailable
+        })
     }
 
     pub fn refresh_google_token(&self, refresh_token: &str) -> RefreshOutcome {
@@ -262,6 +274,53 @@ mod tests {
             Duration::from_secs(1),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn successful_partial_quota_summary_tries_second_host_and_keeps_first_measurements() {
+        let first = test_http::serve_once(
+            200,
+            &[],
+            r#"{"groups":[{"buckets":[
+            {"bucketId":"3p-5h","remainingFraction":0.75}
+        ]}]}"#,
+        );
+        let second = test_http::serve_once(
+            200,
+            &[],
+            r#"{"groups":[{"buckets":[
+            {"bucketId":"3p-5h","remainingFraction":0.9},
+            {"bucketId":"gemini-weekly","remainingFraction":0.6,"resetTime":"2026-12-10T03:00:00Z"},
+            {"bucketId":"gemini-5h","remainingFraction":0.85,"resetTime":"2026-12-03T08:00:00Z"}
+        ]}]}"#,
+        );
+        let client = AntigravityClient::with_endpoints(
+            vec![first, second],
+            String::new(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let quotas = super::super::cloud_summary(client.cloud_responses(
+            super::super::QUOTA_SUMMARY_PATH,
+            "test-token",
+            json!({}),
+            CloudUserAgent::Antigravity,
+        ))
+        .unwrap();
+        let quota = |id: &str| quotas.iter().find(|q| q.id == id).unwrap();
+        assert_eq!(quotas.len(), 3);
+        assert_eq!(quota("claude").used_percent, 25.0);
+        assert_eq!(quota("geminiPro").used_percent, 15.0);
+        assert_eq!(quota("geminiWeekly").used_percent, 40.0);
+        assert_eq!(
+            quota("geminiPro").resets_at.unwrap().to_rfc3339(),
+            "2026-12-03T08:00:00+00:00"
+        );
+        assert_eq!(
+            quota("geminiWeekly").resets_at.unwrap().to_rfc3339(),
+            "2026-12-10T03:00:00+00:00"
+        );
+        assert_ne!(quota("claude").source_note, quota("geminiPro").source_note);
     }
 
     #[test]

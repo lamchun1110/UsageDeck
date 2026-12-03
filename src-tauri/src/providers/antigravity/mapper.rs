@@ -35,32 +35,64 @@ const BUCKETS: [(&str, &str, &str, u64); 4] = [
     ),
 ];
 
-pub fn parse_quota_summary(value: &Value) -> Option<Vec<QuotaWindow>> {
+pub(super) fn quota_order(quota: &QuotaWindow) -> usize {
+    BUCKETS
+        .iter()
+        .position(|(_, id, _, _)| *id == quota.id)
+        .unwrap_or(BUCKETS.len())
+}
+
+pub fn parse_quota_summary(value: &Value, source: &str) -> Option<Vec<QuotaWindow>> {
     let groups = value
         .pointer("/response/groups")
         .or_else(|| value.get("groups"))?
         .as_array()?;
+    map_quota_groups(groups, "bucketId", "remainingFraction", "resetTime", source)
+}
+
+pub(super) fn parse_cli_usage(value: &Value) -> Option<Vec<QuotaWindow>> {
+    if value.get("status")?.as_str()? != "SUCCESS"
+        || value.pointer("/command/name")?.as_str()? != "usage"
+    {
+        return None;
+    }
+    let groups = value.pointer("/command/data/groups")?.as_array()?;
+    map_quota_groups(
+        groups,
+        "id",
+        "remaining_fraction",
+        "reset_time",
+        "Antigravity CLI (agy usage --json)",
+    )
+}
+
+fn map_quota_groups(
+    groups: &[Value],
+    id_key: &str,
+    fraction_key: &str,
+    reset_key: &str,
+    source: &str,
+) -> Option<Vec<QuotaWindow>> {
     let mut found = std::collections::HashMap::new();
     for bucket in groups
         .iter()
         .filter_map(|group| group.get("buckets").and_then(Value::as_array))
         .flatten()
     {
-        let Some(id) = bucket.get("bucketId").and_then(Value::as_str) else {
+        let Some(id) = bucket.get(id_key).and_then(Value::as_str) else {
             continue;
         };
         if !BUCKETS.iter().any(|spec| spec.0 == id) || found.contains_key(id) {
             continue;
         }
-        let Some(fraction) = bucket.get("remainingFraction").and_then(number) else {
+        let Some(fraction) = bucket.get(fraction_key).and_then(number) else {
             continue;
         };
-        let reset = bucket
-            .get("resetTime")
-            .and_then(Value::as_str)
-            .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
-            .map(|date| date.to_utc());
-        found.insert(id.to_owned(), (fraction, reset));
+        let reset = reset_time(bucket.get(reset_key));
+        found.insert(id, (fraction, reset));
+    }
+    if found.is_empty() {
+        return None;
     }
     Some(
         BUCKETS
@@ -70,7 +102,7 @@ pub fn parse_quota_summary(value: &Value) -> Option<Vec<QuotaWindow>> {
                 Some(QuotaWindow {
                     id: (*quota_id).into(),
                     label: (*label).into(),
-                    used_percent: ((1.0 - remaining.clamp(0.0, 1.0)) * 100.0).round(),
+                    used_percent: 100.0 - remaining.clamp(0.0, 1.0) * 100.0,
                     resets_at: *resets_at,
                     period_seconds: *period_seconds,
                     format: QuotaFormat::Percent,
@@ -78,7 +110,7 @@ pub fn parse_quota_summary(value: &Value) -> Option<Vec<QuotaWindow>> {
                     limit_value: None,
                     unit: None,
                     estimated: false,
-                    source_note: None,
+                    source_note: Some(source.to_owned()),
                 })
             })
             .collect(),
@@ -150,7 +182,7 @@ pub fn parse_cloud_models(value: &Value) -> Vec<ModelConfig> {
                 .and_then(trimmed)
                 .unwrap_or(key)
                 .to_owned();
-            Some(model_config(label, Some(model_id), model.get("quotaInfo")))
+            model_config(label, Some(model_id), model.get("quotaInfo"))
         })
         .collect()
 }
@@ -167,12 +199,12 @@ pub fn parse_quota_buckets(value: &Value) -> Vec<ModelConfig> {
                 .and_then(Value::as_str)
                 .and_then(trimmed)?
                 .to_owned();
-            Some(model_config(&id, Some(id.clone()), Some(bucket)))
+            model_config(&id, Some(id.clone()), Some(bucket))
         })
         .collect()
 }
 
-pub fn build_legacy_quotas(configs: Vec<ModelConfig>) -> Vec<QuotaWindow> {
+pub fn build_legacy_quotas(configs: Vec<ModelConfig>, source: &str) -> Vec<QuotaWindow> {
     let mut gemini: Option<(f64, Option<chrono::DateTime<chrono::Utc>>)> = None;
     let mut claude: Option<(f64, Option<chrono::DateTime<chrono::Utc>>)> = None;
     for config in configs {
@@ -205,7 +237,7 @@ pub fn build_legacy_quotas(configs: Vec<ModelConfig>) -> Vec<QuotaWindow> {
         Some(QuotaWindow {
             id: id.into(),
             label: label.into(),
-            used_percent: ((1.0 - remaining.clamp(0.0, 1.0)) * 100.0).round(),
+            used_percent: 100.0 - remaining.clamp(0.0, 1.0) * 100.0,
             resets_at,
             period_seconds: 5 * 60 * 60,
             format: QuotaFormat::Percent,
@@ -213,7 +245,7 @@ pub fn build_legacy_quotas(configs: Vec<ModelConfig>) -> Vec<QuotaWindow> {
             limit_value: None,
             unit: None,
             estimated: false,
-            source_note: None,
+            source_note: Some(source.to_owned()),
         })
     })
     .collect()
@@ -229,23 +261,28 @@ fn model_from_ls(value: &Value) -> Option<ModelConfig> {
         .and_then(Value::as_str)
         .and_then(trimmed)
         .map(str::to_owned);
-    Some(model_config(label, model_id, value.get("quotaInfo")))
+    model_config(label, model_id, value.get("quotaInfo"))
 }
 
-fn model_config(label: &str, model_id: Option<String>, quota: Option<&Value>) -> ModelConfig {
-    ModelConfig {
+fn model_config(
+    label: &str,
+    model_id: Option<String>,
+    quota: Option<&Value>,
+) -> Option<ModelConfig> {
+    let quota = quota?;
+    Some(ModelConfig {
         label: label.to_owned(),
         model_id,
-        remaining_fraction: quota
-            .and_then(|value| value.get("remainingFraction"))
-            .and_then(number)
-            .unwrap_or(0.0),
-        resets_at: quota
-            .and_then(|value| value.get("resetTime"))
-            .and_then(Value::as_str)
-            .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
-            .map(|date| date.to_utc()),
-    }
+        remaining_fraction: number(quota.get("remainingFraction")?)?,
+        resets_at: reset_time(quota.get("resetTime")),
+    })
+}
+
+fn reset_time(value: Option<&Value>) -> Option<DateTime<chrono::Utc>> {
+    DateTime::parse_from_rfc3339(value?.as_str()?)
+        .ok()
+        .filter(|date| date.timestamp() > 0)
+        .map(|date| date.to_utc())
 }
 
 fn trimmed(value: &str) -> Option<&str> {
@@ -279,19 +316,75 @@ mod tests {
     use serde_json::{json, Value};
 
     use super::{
-        build_legacy_quotas, parse_cloud_models, parse_command_model_configs, parse_quota_buckets,
-        parse_quota_summary, parse_user_status,
+        build_legacy_quotas, parse_cli_usage, parse_cloud_models, parse_command_model_configs,
+        parse_quota_buckets, parse_quota_summary, parse_user_status,
     };
 
     #[test]
     fn maps_authoritative_pool_summary_in_fixed_order() {
         let value: Value = serde_json::from_str(include_str!("fixtures/quota_summary.json"))
             .expect("valid fixture");
-        let quotas = parse_quota_summary(&value).unwrap();
+        let quotas = parse_quota_summary(&value, "test summary").unwrap();
         assert_eq!(quotas.len(), 2);
         assert_eq!(quotas[0].id, "geminiPro");
         assert_eq!(quotas[0].used_percent, 20.0);
         assert_eq!(quotas[1].id, "claudeWeekly");
+    }
+
+    #[test]
+    fn maps_cli_gemini_windows_with_independent_percentages_and_resets() {
+        let value = json!({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {"groups": [
+                    {"name": "Gemini Models", "buckets": [
+                        {"id": "gemini-weekly", "window": "weekly",
+                         "remaining_fraction": 0.42, "reset_time": "2026-12-10T03:17:25Z"},
+                        {"id": "gemini-5h", "window": "5h",
+                         "remaining_fraction": 0.81, "reset_time": "2026-12-03T08:04:23Z"}
+                    ]},
+                    {"name": "Claude and GPT models", "buckets": [
+                        {"id": "3p-5h", "window": "5h",
+                         "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"}
+                    ]}
+                ]}
+            }
+        });
+
+        let quotas = parse_cli_usage(&value).unwrap();
+        let [session, weekly, claude] = quotas.as_slice() else {
+            panic!("expected Gemini session, Gemini weekly, and Claude quotas");
+        };
+        assert_eq!(session.id, "geminiPro");
+        assert_eq!(session.used_percent, 19.0);
+        assert_eq!(session.period_seconds, 18_000);
+        assert_eq!(
+            session.resets_at.unwrap().to_rfc3339(),
+            "2026-12-03T08:04:23+00:00"
+        );
+        assert_eq!(weekly.id, "geminiWeekly");
+        assert_eq!(weekly.used_percent, 58.0);
+        assert_eq!(weekly.period_seconds, 604_800);
+        assert_eq!(
+            weekly.resets_at.unwrap().to_rfc3339(),
+            "2026-12-10T03:17:25+00:00"
+        );
+        assert_eq!(claude.used_percent, 0.0);
+        assert_eq!(claude.resets_at, None);
+    }
+
+    #[test]
+    fn a_summary_without_usable_quota_falls_back() {
+        assert!(parse_quota_summary(&json!({"groups": []}), "test summary").is_none());
+        let value = json!({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {"groups": [{"buckets": [{"id": "gemini-5h"}]}]}
+            }
+        });
+        assert!(parse_cli_usage(&value).is_none());
     }
 
     #[test]
@@ -305,7 +398,7 @@ mod tests {
             ]}
         }});
         let (plan, configs) = parse_user_status(&value).unwrap();
-        let quotas = build_legacy_quotas(configs);
+        let quotas = build_legacy_quotas(configs, "test models");
         assert_eq!(plan.as_deref(), Some("Pro"));
         assert_eq!(
             quotas
@@ -319,12 +412,43 @@ mod tests {
     }
 
     #[test]
+    fn missing_model_measurements_do_not_exhaust_the_pool_but_explicit_zero_does() {
+        let mut value = json!({"clientModelConfigs": [
+            {"label": "Gemini A", "quotaInfo": {"remainingFraction": 0.75, "resetTime":"2026-12-03T09:00:00Z"}},
+            {"label": "Gemini B"},
+            {"label": "Gemini C", "quotaInfo": {"remainingFraction": "invalid"}}
+        ]});
+        let pool = |v: &Value| {
+            build_legacy_quotas(parse_command_model_configs(v).unwrap(), "test model quota")
+                .remove(0)
+        };
+        let measured = pool(&value);
+        assert_eq!(measured.used_percent, 25.0);
+        assert_eq!(
+            measured.resets_at.unwrap().to_rfc3339(),
+            "2026-12-03T09:00:00+00:00"
+        );
+        value["clientModelConfigs"][1]["quotaInfo"] =
+            json!({"remainingFraction": 0, "resetTime":"2026-12-03T12:00:00Z"});
+        let exhausted = pool(&value);
+        assert_eq!(exhausted.used_percent, 100.0);
+        assert_eq!(
+            exhausted.resets_at.unwrap().to_rfc3339(),
+            "2026-12-03T12:00:00+00:00"
+        );
+    }
+
+    #[test]
     fn command_models_cloud_models_and_quota_buckets_share_pooling_rules() {
         let command = json!({"clientModelConfigs": [
             {"label": "Claude Opus", "quotaInfo": {"remainingFraction": 0.25}}
         ]});
         assert_eq!(
-            build_legacy_quotas(parse_command_model_configs(&command).unwrap())[0].id,
+            build_legacy_quotas(
+                parse_command_model_configs(&command).unwrap(),
+                "test models"
+            )[0]
+            .id,
             "claude"
         );
 
@@ -333,7 +457,7 @@ mod tests {
             "internal": {"displayName": "Claude Internal", "isInternal": true},
             "blacklisted": {"model": "MODEL_GOOGLE_GEMINI_2_5_PRO", "displayName": "Gemini 2.5 Pro"}
         }});
-        let quotas = build_legacy_quotas(parse_cloud_models(&cloud));
+        let quotas = build_legacy_quotas(parse_cloud_models(&cloud), "test models");
         assert_eq!(quotas.len(), 1);
         assert_eq!(quotas[0].used_percent, 60.0);
 
@@ -341,7 +465,7 @@ mod tests {
             {"modelId": "gemini-3-pro", "remainingFraction": 0.5},
             {"modelId": "gemini-3-flash", "remainingFraction": 0.9}
         ]});
-        let quotas = build_legacy_quotas(parse_quota_buckets(&buckets));
+        let quotas = build_legacy_quotas(parse_quota_buckets(&buckets), "test models");
         assert_eq!(quotas[0].id, "geminiPro");
         assert_eq!(quotas[0].used_percent, 50.0);
     }
