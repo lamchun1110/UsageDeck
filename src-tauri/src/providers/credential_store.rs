@@ -194,7 +194,7 @@ pub fn generic_password_service_exists(
     if std::thread::Builder::new()
         .name("usagedeck-keychain-probe".into())
         .spawn(move || {
-            let _ = sender.send(generic_password_service_exists_blocking(&probe_service));
+            let _ = sender.send(generic_password_exists(&probe_service, None));
         })
         .is_err()
     {
@@ -224,12 +224,17 @@ fn release_probe(service: String, answer: Option<bool>) {
 }
 
 #[cfg(target_os = "macos")]
-fn generic_password_service_exists_blocking(service: &str) -> Option<bool> {
+pub(super) fn generic_password_exists(service: &str, account: Option<&str>) -> Option<bool> {
     use security_framework::item::{ItemClass, ItemSearchOptions};
 
-    match ItemSearchOptions::new()
-        .class(ItemClass::generic_password())
-        .service(service)
+    let mut query = ItemSearchOptions::new();
+    query.class(ItemClass::generic_password()).service(service);
+    if let Some(account) = account {
+        query.account(account);
+    }
+    // Presence checks need only metadata. Requesting password data can show a
+    // Keychain access dialog for credentials owned by another app.
+    match query
         .load_attributes(true)
         .skip_authenticated_items(true)
         .search()
@@ -242,9 +247,46 @@ fn generic_password_service_exists_blocking(service: &str) -> Option<bool> {
 
 #[cfg(target_os = "macos")]
 fn read_generic_password_uncached(service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
-    use security_framework::passwords::{generic_password, PasswordOptions};
+    use security_framework::passwords::PasswordOptions;
 
-    match generic_password(PasswordOptions::new_generic_password(service, account)) {
+    read_macos_password(PasswordOptions::new_generic_password(service, account))
+}
+
+/// Use inside a process with legacy Keychain interaction disabled. The
+/// Data Protection Keychain additionally takes its UI policy on the query.
+#[cfg(target_os = "macos")]
+pub(super) fn read_background_password(
+    service: &str,
+    account: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    use core_foundation::{
+        base::TCFType,
+        string::{CFString, CFStringRef},
+    };
+    use security_framework::passwords::PasswordOptions;
+
+    unsafe extern "C" {
+        static kSecUseAuthenticationUI: CFStringRef;
+        static kSecUseAuthenticationUIFail: CFStringRef;
+    }
+    let mut options = PasswordOptions::new_generic_password(service, account);
+    // The crate has no setter for this query option. Both symbols are
+    // process-lifetime CFStrings exported by the Security framework.
+    #[allow(deprecated)]
+    unsafe {
+        options.query.push((
+            CFString::wrap_under_get_rule(kSecUseAuthenticationUI),
+            CFString::wrap_under_get_rule(kSecUseAuthenticationUIFail).into_CFType(),
+        ));
+    }
+    read_macos_password(options)
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_password(
+    options: security_framework::passwords::PasswordOptions,
+) -> Result<Option<Vec<u8>>, String> {
+    match security_framework::passwords::generic_password(options) {
         Ok(value) => Ok(Some(value)),
         Err(error) if error.code() == MACOS_ITEM_NOT_FOUND => Ok(None),
         Err(_) => Err("The macOS Keychain could not be read.".into()),
@@ -926,6 +968,14 @@ mod tests {
         let result = (|| -> Result<(), String> {
             super::delete_owned_password(&service, account)?;
             super::write_owned_password(&service, account, b"first-value")?;
+            #[cfg(target_os = "macos")]
+            if super::generic_password_exists(&service, Some(account)) != Some(true)
+                || super::generic_password_exists(&service, Some("another-account")) != Some(false)
+            {
+                return Err(
+                    "The Keychain metadata lookup did not match the requested account.".into(),
+                );
+            }
             if super::read_owned_password(&service, account)?.as_deref()
                 != Some(b"first-value".as_slice())
             {
