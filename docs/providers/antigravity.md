@@ -23,6 +23,11 @@ Cloud Code quota data. With older per-model reports, the session row uses the lo
 remaining percentage in the pool and that model's reset time. The weekly row requires a reported
 weekly quota bucket.
 
+On macOS, UsageDeck checks for the Gemini Keychain entry using its service and account names.
+If the CLI or language server cannot supply both windows, the cloud fallback can use the credential
+when Keychain already permits access. If access would require a dialog, UsageDeck skips that read
+and keeps any available quota measurements.
+
 ## Troubleshooting
 
 - **Not signed in** — open Antigravity or run `agy`, complete sign-in, then refresh UsageDeck.

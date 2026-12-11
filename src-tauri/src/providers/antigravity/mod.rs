@@ -2,6 +2,8 @@ mod auth;
 mod cli;
 mod client;
 mod discovery;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_cloud;
 mod mapper;
 
 use std::path::PathBuf;
@@ -86,12 +88,20 @@ pub(crate) fn definition() -> ProviderDefinition {
 }
 
 #[derive(Debug, Error)]
+#[cfg_attr(target_os = "macos", derive(serde::Serialize, serde::Deserialize))]
 pub enum AntigravityError {
     #[error("Start Antigravity or run `agy` and try again.")]
     NotSignedIn,
     #[error("Antigravity sign-in expired. Open Antigravity or run `agy` to refresh.")]
     AuthExpired,
-    #[error("Antigravity credentials could not be read from secure storage.")]
+    #[cfg_attr(
+        target_os = "macos",
+        error("Gemini Keychain access is unavailable in the background. Try `agy usage --json` in Terminal, then refresh UsageDeck.")
+    )]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        error("Antigravity credentials could not be read from secure storage.")
+    )]
     CredentialStoreUnreadable,
     #[error("Antigravity credentials are invalid. Sign in again in Antigravity or `agy`.")]
     InvalidCredentialData,
@@ -113,12 +123,17 @@ impl AntigravityProvider {
     }
 
     fn refresh_inner(&self) -> Result<ProviderSnapshot, AntigravityError> {
+        #[cfg(target_os = "macos")]
+        let cloud = || macos_cloud::refresh(self.access_token_cache.path());
+        #[cfg(not(target_os = "macos"))]
+        let cloud = || self.refresh_cloud();
+
         let cli = cli::read_quotas().map(|quotas| snapshot(None, quotas));
         with_gemini_fallback(cli, || {
             let local = discover().and_then(|server| {
                 local_snapshot(|method| self.client.call_language_server(&server, method))
             });
-            with_gemini_fallback(local, || self.refresh_cloud())
+            with_gemini_fallback(local, cloud)
         })
     }
 

@@ -10,7 +10,11 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use crate::providers::credential_store::{decode_go_keyring_value, read_generic_password};
+use crate::providers::credential_store::decode_go_keyring_value;
+#[cfg(target_os = "macos")]
+use crate::providers::credential_store::read_background_password as read_token_bytes;
+#[cfg(not(target_os = "macos"))]
+use crate::providers::credential_store::read_generic_password as read_token_bytes;
 
 use super::AntigravityError;
 
@@ -18,6 +22,8 @@ const ACCESS_TOKEN_CACHE_VERSION: u8 = 1;
 const ACCESS_TOKEN_CACHE_LIMIT: u64 = 64 * 1024;
 const ACCESS_TOKEN_EXPIRY_BUFFER_MILLIS: i64 = 60_000;
 const DEFAULT_ACCESS_TOKEN_LIFETIME_SECONDS: f64 = 3_600.0;
+const CREDENTIAL_SERVICE: &str = "gemini";
+const CREDENTIAL_ACCOUNT: &str = "antigravity";
 
 #[derive(Debug, Clone)]
 pub struct AntigravityToken {
@@ -43,6 +49,11 @@ struct CachedAccessToken {
 impl AccessTokenCache {
     pub fn new(path: PathBuf) -> Self {
         Self { path }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn path(&self) -> &Path {
+        &self.path
     }
 
     pub fn load(&self, refresh_token: Option<&str>, now: DateTime<Utc>) -> Option<String> {
@@ -123,7 +134,7 @@ impl AccessTokenCache {
 }
 
 pub fn load_token() -> Result<Option<AntigravityToken>, AntigravityError> {
-    let Some(raw) = read_generic_password("gemini", "antigravity")
+    let Some(raw) = read_token_bytes(CREDENTIAL_SERVICE, CREDENTIAL_ACCOUNT)
         .map_err(|_| AntigravityError::CredentialStoreUnreadable)?
     else {
         return Ok(None);
@@ -134,13 +145,19 @@ pub fn load_token() -> Result<Option<AntigravityToken>, AntigravityError> {
 }
 
 pub fn has_local_credentials() -> bool {
-    credential_state_is_actionable(load_token())
+    #[cfg(target_os = "macos")]
+    let present = crate::providers::credential_store::generic_password_exists(
+        CREDENTIAL_SERVICE,
+        Some(CREDENTIAL_ACCOUNT),
+    );
+    #[cfg(not(target_os = "macos"))]
+    let present = load_token().ok().map(|token| token.is_some());
+
+    credential_state_is_actionable(present)
 }
 
-fn credential_state_is_actionable(
-    state: Result<Option<AntigravityToken>, AntigravityError>,
-) -> bool {
-    !matches!(state, Ok(None))
+fn credential_state_is_actionable(present: Option<bool>) -> bool {
+    present != Some(false)
 }
 
 pub fn credential_fingerprint(refresh_token: Option<&str>) -> Option<[u8; 32]> {
@@ -289,9 +306,7 @@ mod tests {
 
     use super::{
         credential_fingerprint, credential_state_is_actionable, extract_token, AccessTokenCache,
-        AntigravityToken,
     };
-    use crate::providers::antigravity::AntigravityError;
 
     #[test]
     fn extracts_nested_go_keyring_token() {
@@ -314,15 +329,9 @@ mod tests {
 
     #[test]
     fn credential_store_failures_remain_actionable_during_detection() {
-        assert!(!credential_state_is_actionable(Ok(None)));
-        assert!(credential_state_is_actionable(Ok(Some(AntigravityToken {
-            access_token: Some("access".into()),
-            refresh_token: None,
-            expiry: None,
-        }))));
-        assert!(credential_state_is_actionable(Err(
-            AntigravityError::CredentialStoreUnreadable
-        )));
+        assert!(!credential_state_is_actionable(Some(false)));
+        assert!(credential_state_is_actionable(Some(true)));
+        assert!(credential_state_is_actionable(None));
     }
 
     #[test]
