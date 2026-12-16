@@ -104,9 +104,39 @@ fn is_executable_file(path: &Path) -> bool {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{find_program, run_usage, CliUsage};
+    use super::{find_program, run_usage, CliUsage, USAGE_TIMEOUT};
     use crate::child_process::background_command;
     use std::{env, fs, os::unix::fs::PermissionsExt, time::Duration};
+
+    #[test]
+    fn successful_cli_preserves_both_gemini_resets_even_with_an_unused_session() {
+        let response = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+            {"buckets":[
+                {"id":"gemini-weekly","remaining_fraction":0.61,"reset_time":"2026-12-17T16:11:34Z"},
+                {"id":"gemini-5h","remaining_fraction":1,"reset_time":"2026-12-16T20:17:50Z"}
+            ]}
+        ]}}}"#;
+        let mut command = background_command("printf");
+        command.args(["%s", response]);
+        let CliUsage::Measured(quotas) = run_usage(&mut command, USAGE_TIMEOUT) else {
+            panic!("expected a successful CLI measurement");
+        };
+        let [session, weekly] = quotas.as_slice() else {
+            panic!("expected both Gemini windows");
+        };
+        assert_eq!(session.id, "geminiPro");
+        assert_eq!(session.used_percent, 0.0);
+        assert_eq!(
+            session.resets_at.unwrap().to_rfc3339(),
+            "2026-12-16T20:17:50+00:00"
+        );
+        assert_eq!(weekly.id, "geminiWeekly");
+        assert_eq!(weekly.used_percent, 39.0);
+        assert_eq!(
+            weekly.resets_at.unwrap().to_rfc3339(),
+            "2026-12-17T16:11:34+00:00"
+        );
+    }
 
     #[test]
     fn only_a_missed_deadline_is_reported_as_a_timeout() {
