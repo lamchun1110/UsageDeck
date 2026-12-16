@@ -19,6 +19,7 @@ use crate::models::{
 
 use self::{
     auth::{load_token, AccessTokenCache},
+    cli::CliUsage,
     client::{AntigravityClient, CloudOutcome, CloudUserAgent, RefreshOutcome},
     discovery::discover,
     mapper::{
@@ -105,6 +106,8 @@ pub enum AntigravityError {
     CredentialStoreUnreadable,
     #[error("Antigravity credentials are invalid. Sign in again in Antigravity or `agy`.")]
     InvalidCredentialData,
+    #[error("`agy usage --json` timed out. Refresh UsageDeck to try again.")]
+    CliTimedOut,
     #[error("Antigravity usage is temporarily unavailable. Try again shortly.")]
     Unavailable,
 }
@@ -128,8 +131,7 @@ impl AntigravityProvider {
         #[cfg(not(target_os = "macos"))]
         let cloud = || self.refresh_cloud();
 
-        let cli = cli::read_quotas().map(|quotas| snapshot(None, quotas));
-        with_gemini_fallback(cli, || {
+        with_cli_usage(cli::read_quotas(), || {
             let local = discover().and_then(|server| {
                 local_snapshot(|method| self.client.call_language_server(&server, method))
             });
@@ -283,6 +285,22 @@ impl AntigravityProvider {
         } else {
             Ok(snapshot(plan, quotas))
         }
+    }
+}
+
+/// The credential store is only read because the CLI did not answer. When that read is denied
+/// after a CLI timeout, report the timeout; other fallback errors carry their own evidence.
+fn with_cli_usage(
+    cli: CliUsage,
+    fallback: impl FnOnce() -> Result<ProviderSnapshot, AntigravityError>,
+) -> Result<ProviderSnapshot, AntigravityError> {
+    match cli {
+        CliUsage::Measured(quotas) => with_gemini_fallback(Some(snapshot(None, quotas)), fallback),
+        CliUsage::TimedOut => fallback().map_err(|error| match error {
+            AntigravityError::CredentialStoreUnreadable => AntigravityError::CliTimedOut,
+            error => error,
+        }),
+        CliUsage::Unavailable => fallback(),
     }
 }
 
@@ -535,7 +553,7 @@ impl crate::providers::UsageProvider for AntigravityProvider {
                 | AntigravityError::AuthExpired
                 | AntigravityError::InvalidCredentialData => Kind::Authentication,
                 AntigravityError::CredentialStoreUnreadable => Kind::CredentialStorage,
-                AntigravityError::Unavailable => Kind::Network,
+                AntigravityError::CliTimedOut | AntigravityError::Unavailable => Kind::Network,
             };
             crate::providers::ProviderError::from_display(kind, error)
         })
@@ -669,6 +687,34 @@ mod tests {
         })
         .unwrap();
         assert_eq!(selected.quotas.len(), 2);
+    }
+
+    #[test]
+    fn cli_timeout_replaces_only_an_unreadable_credential_store() {
+        use super::{with_cli_usage, CliUsage};
+
+        let after = |cli, error| with_cli_usage(cli, || Err(error)).unwrap_err();
+        assert!(matches!(
+            after(
+                CliUsage::TimedOut,
+                AntigravityError::CredentialStoreUnreadable
+            ),
+            AntigravityError::CliTimedOut
+        ));
+        assert!(matches!(
+            after(
+                CliUsage::Unavailable,
+                AntigravityError::CredentialStoreUnreadable
+            ),
+            AntigravityError::CredentialStoreUnreadable
+        ));
+        assert!(matches!(
+            after(CliUsage::TimedOut, AntigravityError::AuthExpired),
+            AntigravityError::AuthExpired
+        ));
+
+        let recovered = with_cli_usage(CliUsage::TimedOut, || Ok(super::snapshot(None, vec![])));
+        assert!(recovered.is_ok());
     }
 
     #[test]

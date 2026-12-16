@@ -33,4 +33,6 @@ and keeps any available quota measurements.
 - **Not signed in** — open Antigravity or run `agy`, complete sign-in, then refresh UsageDeck.
 - **Sign-in expired** — authenticate again in Antigravity or with `agy`.
 - **Credentials could not be read** — reopen Antigravity so its local sign-in state can be restored.
+- **`agy usage --json` timed out** — the CLI took longer than 20 seconds to answer. Refresh again, or
+  run the command in a terminal to see why it is slow.
 - **Usage temporarily unavailable** — wait briefly and refresh again.

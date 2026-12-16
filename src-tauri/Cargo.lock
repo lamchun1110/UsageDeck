@@ -5140,7 +5140,7 @@ dependencies = [
 
 [[package]]
 name = "usagedeck"
-version = "0.7.19"
+version = "0.7.20"
 dependencies = [
  "aes",
  "base64 0.23.1",

@@ -1,7 +1,9 @@
 use std::{
     env,
     ffi::OsStr,
+    io,
     path::{Path, PathBuf},
+    process::Command,
     time::Duration,
 };
 
@@ -12,23 +14,47 @@ use crate::{
 
 use super::mapper::parse_cli_usage;
 
-const USAGE_TIMEOUT: Duration = Duration::from_secs(8);
+const USAGE_TIMEOUT: Duration = Duration::from_secs(20);
 
-pub(super) fn read_quotas() -> Option<Vec<QuotaWindow>> {
+#[derive(Debug, PartialEq)]
+pub(super) enum CliUsage {
+    Measured(Vec<QuotaWindow>),
+    TimedOut,
+    Unavailable,
+}
+
+pub(super) fn read_quotas() -> CliUsage {
     let home = crate::providers::home_directory();
     let path = env::var_os("PATH").unwrap_or_default();
-    let mut command = background_command(&find_program(&home, &path)?);
+    let Some(program) = find_program(&home, &path) else {
+        return CliUsage::Unavailable;
+    };
+    let mut command = background_command(&program);
     command.args(["usage", "--json"]);
     if home.is_absolute() {
         command.current_dir(home);
     }
 
-    let output = output_with_timeout(&mut command, USAGE_TIMEOUT).ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let value = serde_json::from_slice(&output.stdout).ok()?;
-    parse_cli_usage(&value)
+    run_usage(&mut command, USAGE_TIMEOUT)
+}
+
+fn run_usage(command: &mut Command, timeout: Duration) -> CliUsage {
+    let output = match output_with_timeout(command, timeout) {
+        Ok(output) if output.status.success() => output,
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+            crate::app_warn!(
+                "plugin:antigravity",
+                "CLI usage request timed out after {}ms",
+                timeout.as_millis()
+            );
+            return CliUsage::TimedOut;
+        }
+        _ => return CliUsage::Unavailable,
+    };
+    serde_json::from_slice(&output.stdout)
+        .ok()
+        .and_then(|value| parse_cli_usage(&value))
+        .map_or(CliUsage::Unavailable, CliUsage::Measured)
 }
 
 fn find_program(home: &Path, path: &OsStr) -> Option<PathBuf> {
@@ -78,8 +104,67 @@ fn is_executable_file(path: &Path) -> bool {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::find_program;
-    use std::{env, fs, os::unix::fs::PermissionsExt};
+    use super::{find_program, run_usage, CliUsage, USAGE_TIMEOUT};
+    use crate::child_process::background_command;
+    use std::{env, fs, os::unix::fs::PermissionsExt, time::Duration};
+
+    #[test]
+    fn successful_cli_preserves_both_gemini_resets_even_with_an_unused_session() {
+        let response = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+            {"buckets":[
+                {"id":"gemini-weekly","remaining_fraction":0.61,"reset_time":"2026-12-17T16:11:34Z"},
+                {"id":"gemini-5h","remaining_fraction":1,"reset_time":"2026-12-16T20:17:50Z"}
+            ]}
+        ]}}}"#;
+        let mut command = background_command("printf");
+        command.args(["%s", response]);
+        let CliUsage::Measured(quotas) = run_usage(&mut command, USAGE_TIMEOUT) else {
+            panic!("expected a successful CLI measurement");
+        };
+        let [session, weekly] = quotas.as_slice() else {
+            panic!("expected both Gemini windows");
+        };
+        assert_eq!(session.id, "geminiPro");
+        assert_eq!(session.used_percent, 0.0);
+        assert_eq!(
+            session.resets_at.unwrap().to_rfc3339(),
+            "2026-12-16T20:17:50+00:00"
+        );
+        assert_eq!(weekly.id, "geminiWeekly");
+        assert_eq!(weekly.used_percent, 39.0);
+        assert_eq!(
+            weekly.resets_at.unwrap().to_rfc3339(),
+            "2026-12-17T16:11:34+00:00"
+        );
+    }
+
+    #[test]
+    fn only_a_missed_deadline_is_reported_as_a_timeout() {
+        assert_eq!(
+            run_usage(
+                background_command("sleep").arg("5"),
+                Duration::from_millis(100)
+            ),
+            CliUsage::TimedOut
+        );
+        for script in ["exit 1", "printf 'not json'", "printf '{}'"] {
+            assert_eq!(
+                run_usage(
+                    background_command("/bin/sh").args(["-c", script]),
+                    Duration::from_secs(10)
+                ),
+                CliUsage::Unavailable,
+                "{script}"
+            );
+        }
+        assert_eq!(
+            run_usage(
+                &mut background_command("/nonexistent/agy"),
+                Duration::from_secs(10)
+            ),
+            CliUsage::Unavailable
+        );
+    }
 
     #[test]
     fn non_executable_path_entry_does_not_hide_an_installed_cli() {
