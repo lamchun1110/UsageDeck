@@ -16,9 +16,10 @@ use crate::{
     storage::Storage,
 };
 
-// Cursor can make several bounded requests in sequence; allow its full healthy network budget
-// before quarantining the synchronous provider worker.
-const PROVIDER_REFRESH_TIMEOUT: Duration = Duration::from_secs(120);
+// Some providers make several bounded requests in sequence; allow the full healthy budget before
+// quarantining the synchronous provider worker. Antigravity's is the longest: the CLI (20s), local
+// server discovery and calls (about 25s), then the macOS cloud helper (90s).
+const PROVIDER_REFRESH_TIMEOUT: Duration = Duration::from_secs(135);
 // How long a timed-out worker may keep draining before the flight is abandoned so a replacement
 // can run. Backs off exponentially per consecutive abandonment to bound leaked blocking threads.
 const WORKER_DRAIN_GRACE_FLOOR: Duration = Duration::from_secs(30);
@@ -914,7 +915,7 @@ mod tests {
 
     #[test]
     fn production_refresh_timeout_covers_the_longest_bounded_provider_flow() {
-        assert!(PROVIDER_REFRESH_TIMEOUT >= Duration::from_secs(110));
+        assert!(PROVIDER_REFRESH_TIMEOUT >= Duration::from_secs(20 + 25 + 90));
     }
 
     #[test]
